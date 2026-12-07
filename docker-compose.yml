@@ -1,0 +1,154 @@
+version: '3.8'
+
+services:
+
+  # Infrastructure
+  mysql:
+    image: mysql:8.0
+    container_name: payment-mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: paymentdb
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql-data:/var/lib/mysql
+    networks:
+      - payment-network
+
+  redis:
+    image: redis:7-alpine
+    container_name: payment-redis
+    ports:
+      - "6379:6379"
+    networks:
+      - payment-network
+
+  activemq:
+    image: apache/activemq-classic:latest
+    container_name: payment-activemq
+    ports:
+      - "61616:61616"
+      - "8161:8161"
+    networks:
+      - payment-network
+
+  # Platform Services
+  service-registry:
+    build: ./service-registry
+    container_name: service-registry
+    ports:
+      - "8761:8761"
+    networks:
+      - payment-network
+    healthcheck:
+      test: ["CMD", "wget", "-q",
+             "http://localhost:8761/actuator/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  config-server:
+    build: ./config-server
+    container_name: config-server
+    ports:
+      - "8888:8888"
+    environment:
+      - EUREKA_URL=http://service-registry:8761/eureka/
+    depends_on:
+      service-registry:
+        condition: service_healthy
+    networks:
+      - payment-network
+    healthcheck:
+      test: ["CMD", "wget", "-q",
+             "http://localhost:8888/actuator/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  # Application Services
+  payment-processing-service:
+    build: ./payment-processing-service
+    container_name: payment-processing-service
+    ports:
+      - "8082:8082"
+    environment:
+      - EUREKA_URL=http://service-registry:8761/eureka/
+      - CONFIG_URL=http://config-server:8888
+      - DB_URL=jdbc:mysql://mysql:3306/paymentdb
+      - DB_USERNAME=root
+      - DB_PASSWORD=root
+      - REDIS_HOST=redis
+    depends_on:
+      config-server:
+        condition: service_healthy
+    networks:
+      - payment-network
+
+  payment-validation-service:
+    build: ./payment-validation-service
+    container_name: payment-validation-service
+    ports:
+      - "8081:8081"
+    environment:
+      - EUREKA_URL=http://service-registry:8761/eureka/
+      - CONFIG_URL=http://config-server:8888
+    depends_on:
+      config-server:
+        condition: service_healthy
+    networks:
+      - payment-network
+
+  stripe-provider-service:
+    build: ./stripe-provider-service
+    container_name: stripe-provider-service
+    ports:
+      - "8083:8083"
+    environment:
+      - EUREKA_URL=http://service-registry:8761/eureka/
+      - CONFIG_URL=http://config-server:8888
+      - ACTIVEMQ_URL=tcp://activemq:61616
+    depends_on:
+      config-server:
+        condition: service_healthy
+    networks:
+      - payment-network
+
+  auth-service:
+    build: ./auth-service
+    container_name: auth-service
+    ports:
+      - "8084:8084"
+    environment:
+      - EUREKA_URL=http://service-registry:8761/eureka/
+      - CONFIG_URL=http://config-server:8888
+      - DB_URL=jdbc:mysql://mysql:3306/paymentdb
+      - DB_USERNAME=root
+      - DB_PASSWORD=root
+    depends_on:
+      config-server:
+        condition: service_healthy
+    networks:
+      - payment-network
+
+  api-gateway:
+    build: ./api-gateway
+    container_name: api-gateway
+    ports:
+      - "8080:8080"
+    environment:
+      - EUREKA_URL=http://service-registry:8761/eureka/
+      - CONFIG_URL=http://config-server:8888
+    depends_on:
+      config-server:
+        condition: service_healthy
+    networks:
+      - payment-network
+
+networks:
+  payment-network:
+    driver: bridge
+
+volumes:
+  mysql-data:

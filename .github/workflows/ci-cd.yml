@@ -1,0 +1,161 @@
+name: Payment Integration System CI/CD
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ develop ]
+
+env:
+  AWS_REGION: ap-south-1
+  ECR_REGISTRY: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.ap-south-1.amazonaws.com
+
+jobs:
+
+  # JOB 1: Run Tests
+  test:
+    name: Run Unit Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v3
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v3
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Cache Maven packages
+        uses: actions/cache@v3
+        with:
+          path: ~/.m2
+          key: ${{ runner.os }}-m2-${{ hashFiles('**/pom.xml') }}
+
+      - name: Run tests - Validation Service
+        run: |
+          cd payment-validation-service
+          mvn test -q
+
+      - name: Run tests - Processing Service
+        run: |
+          cd payment-processing-service
+          mvn test -q
+
+      - name: Run tests - Auth Service
+        run: |
+          cd auth-service
+          mvn test -q
+
+  # JOB 2: Build and Push Docker Images
+  build-and-push:
+    name: Build & Push to ECR
+    runs-on: ubuntu-latest
+    needs: test
+    if: github.ref == 'refs/heads/main'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v3
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v3
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v2
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v1
+
+      - name: Build and Push - service-registry
+        run: |
+          cd service-registry
+          mvn package -DskipTests -q
+          docker build -t $ECR_REGISTRY/service-registry:latest .
+          docker push $ECR_REGISTRY/service-registry:latest
+
+      - name: Build and Push - config-server
+        run: |
+          cd config-server
+          mvn package -DskipTests -q
+          docker build -t $ECR_REGISTRY/config-server:latest .
+          docker push $ECR_REGISTRY/config-server:latest
+
+      - name: Build and Push - api-gateway
+        run: |
+          cd api-gateway
+          mvn package -DskipTests -q
+          docker build -t $ECR_REGISTRY/api-gateway:latest .
+          docker push $ECR_REGISTRY/api-gateway:latest
+
+      - name: Build and Push - auth-service
+        run: |
+          cd auth-service
+          mvn package -DskipTests -q
+          docker build -t $ECR_REGISTRY/auth-service:latest .
+          docker push $ECR_REGISTRY/auth-service:latest
+
+      - name: Build and Push - payment-validation-service
+        run: |
+          cd payment-validation-service
+          mvn package -DskipTests -q
+          docker build -t $ECR_REGISTRY/payment-validation-service:latest .
+          docker push $ECR_REGISTRY/payment-validation-service:latest
+
+      - name: Build and Push - payment-processing-service
+        run: |
+          cd payment-processing-service
+          mvn package -DskipTests -q
+          docker build -t $ECR_REGISTRY/payment-processing-service:latest .
+          docker push $ECR_REGISTRY/payment-processing-service:latest
+
+      - name: Build and Push - stripe-provider-service
+        run: |
+          cd stripe-provider-service
+          mvn package -DskipTests -q
+          docker build -t $ECR_REGISTRY/stripe-provider-service:latest .
+          docker push $ECR_REGISTRY/stripe-provider-service:latest
+
+  # JOB 3: Deploy to AWS EC2
+  deploy:
+    name: Deploy to AWS EC2
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    if: github.ref == 'refs/heads/main'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v3
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v2
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Deploy to EC2
+        uses: appleboy/ssh-action@master
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ec2-user
+          key: ${{ secrets.EC2_SSH_KEY }}
+          script: |
+            cd /home/ec2-user/payment-integration-system
+            git pull origin main
+            aws ecr get-login-password --region ap-south-1 | \
+              docker login --username AWS \
+              --password-stdin ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.ap-south-1.amazonaws.com
+            docker-compose pull
+            docker-compose up -d
+            docker system prune -f
+            echo "Deployment complete!"
